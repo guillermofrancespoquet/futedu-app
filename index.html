@@ -308,6 +308,11 @@
   .hist-panel tr:last-child td { border-bottom:none; }
   .delta-row { margin-top:10px; font-size:12px; color:var(--ink-3); }
   .delta-row b { color:var(--ink-2); }
+  .quick-read { margin-top:10px; background:var(--bg); border-radius:12px; padding:9px 14px; font-size:12.5px; line-height:1.5; color:var(--ink-2); }
+  .quick-read .qr-title { display:block; font-size:10.5px; font-weight:600; text-transform:uppercase; letter-spacing:.5px; color:var(--ink-3); margin-bottom:3px; }
+  .quick-read p { margin:0 0 3px; }
+  .quick-read p:last-child { margin-bottom:0; }
+  .quick-read b { color:var(--ink); }
 
   /* ---------- settings ---------- */
   .settings-grid { display:grid; grid-template-columns:repeat(3, 1fr); gap:14px; }
@@ -431,6 +436,9 @@
     #printArea .fr-land.fr-an .fr-sec td { font-size:11px; }
     #printArea .fr-land .fr-line { font-size:11px; line-height:1.5; }
     #printArea .fr-land .fr-note { font-size:11px; }
+    #printArea .fr-col { display:flex; flex-direction:column; gap:var(--gut,var(--g)); }   /* right column: Quick read above the history table */
+    #printArea .fr-land .fr-quick .fr-line { font-size:11px; line-height:1.45; margin-bottom:5px; }
+    #printArea .fr-land .fr-quick .fr-line:last-child { margin-bottom:0; }
     /* grey blocks: a visible border and a fixed, generous gutter so they read as separate cards, not as one crowded mass */
     #printArea .fr-land .fr-kpi, #printArea .fr-land .fr-sec { border:1px solid #d9d9df; background:#f7f7f9; border-radius:14px; }
     #printArea .fr-land { --gut:min(14px, calc(var(--g) + 6px)); }
@@ -1914,6 +1922,53 @@ function historyFor(id) {
 }
 function fmtN(v, unit) { return v == null ? '—' : v + (unit || ''); }
 function signed(d, unit) { const s = Math.round(d * 10) / 10; return (s > 0 ? '+' : s < 0 ? '−' : '±') + Math.abs(s) + (unit || ''); }
+// Quick read: a few plain-language sentences about one reading (and the change since the previous one). Rules only, no new data.
+// Changes smaller than FAT_NOISE points of body fat or FFM_NOISE kg of fat-free mass are called "no clear change", since bioimpedance moves with hydration and time of day.
+const FAT_NOISE = 1, FFM_NOISE = 0.5;
+function bioQuickRead(r, prev, prevLabel, t) {
+  if (!r) return [];
+  const out = [], c = classify(r) || {};
+  // 1. where the player stands now
+  const now = [];
+  if (r.body_fat_percent != null) now.push(`Body fat is <b>${r.body_fat_percent}%</b>, ${c.bodyFat === 'bad' ? `above the group target of ${t.bodyFat}%` : `within the group target (up to ${t.bodyFat}%)`}`);
+  if (r.skeletal_muscle_mass_kg != null && r.weight_kg) now.push(`muscle makes up ${(r.skeletal_muscle_mass_kg / r.weight_kg * 100).toFixed(1)}% of body weight`);
+  else if (r.fat_free_mass_kg != null && r.weight_kg) now.push(`${(r.fat_free_mass_kg / r.weight_kg * 100).toFixed(0)}% of body weight is fat-free (muscle, bone, water)`);
+  if (now.length) out.push(now.join('; ') + '.');
+  // 2. what changed since the previous round
+  if (prev) {
+    const fat = r.body_fat_percent != null && prev.body_fat_percent != null ? r.body_fat_percent - prev.body_fat_percent : null;
+    const ffm = r.fat_free_mass_kg != null && prev.fat_free_mass_kg != null ? r.fat_free_mass_kg - prev.fat_free_mass_kg : null;
+    const parts = [];
+    if (fat != null) parts.push(Math.abs(fat) < FAT_NOISE ? 'body fat is about the same' : `body fat is ${fat < 0 ? 'down' : 'up'} ${Math.abs(Math.round(fat * 10) / 10)} points`);
+    if (ffm != null) parts.push(Math.abs(ffm) < FFM_NOISE ? 'fat-free mass is about the same' : `fat-free mass is ${ffm < 0 ? 'down' : 'up'} ${Math.abs(Math.round(ffm * 10) / 10)} kg`);
+    if (parts.length) {
+      let verdict = '';
+      if (fat != null && ffm != null) {
+        const fd = Math.abs(fat) < FAT_NOISE ? 0 : Math.sign(fat), md = Math.abs(ffm) < FFM_NOISE ? 0 : Math.sign(ffm);
+        verdict = fd === 0 && md === 0 ? ' Nothing has moved beyond normal measurement variation.' : fd <= 0 && md >= 0 ? ' A positive direction.' : fd > 0 && md <= 0 ? ' Worth a look at food and training habits.' : '';
+      }
+      out.push(`Since ${escapeHtml(prevLabel)}: ${parts.join(' and ')}.${verdict}`);
+    }
+  } else out.push('This is the first reading, so there is nothing to compare with yet.');
+  // 3. anything to keep an eye on, in plain words
+  const watch = [];
+  if (c.hydration === 'watch') watch.push(`hydration is ${r.total_body_water_percent}%, below ${t.hydMin}%: drink water through the day and measure at a similar time`);
+  if (c.visceralFat === 'bad') watch.push(`visceral fat is ${r.visceral_fat}, at or above 10`);
+  if (c.subFat === 'watch') watch.push(`fat under the skin is ${r.subcutaneous_fat_percent}%`);
+  if (c.smPercent === 'watch' || c.ffm === 'watch') watch.push('muscle / fat-free mass is on the low side');
+  const b = r.muscle_balance;
+  if (b && (b.upper === 'severe' || b.lower === 'severe' || b.overall === 'severe')) watch.push('muscle is quite uneven between sides');
+  if (watch.length) out.push(`To keep an eye on: ${watch.join('; ')}.`);
+  else out[out.length - 1] += ' Nothing else stands out.';   // one line less when there is nothing to flag
+  return out;
+}
+function quickReadHtml(id) {
+  const list = historyFor(id), r = readingFor(id);
+  if (!r) return '';
+  const prev = list.length ? list[list.length - 1] : null;
+  const lines = bioQuickRead(r, prev, prev && prev.round, thresholds);
+  return `<div class="quick-read"><span class="qr-title">Quick read</span>${lines.map(l => `<p>${l}</p>`).join('')}</div>`;
+}
 function previousHtml(id) {
   const list = historyFor(id);
   const r = readingFor(id);
@@ -2300,6 +2355,7 @@ function renderPlayerCard(p) {
       </div>
       ${balanceRowHtml(r && r.muscle_balance)}
       ${previousHtml(p.id)}
+      ${quickReadHtml(p.id)}
       ${historyPanelHtml(p.id)}
       ${notesHtml(p.id)}
       <div class="manual-form${openPanels.has('manual-'+p.id) ? ' open' : ''}" id="manual-${p.id}">
@@ -4416,10 +4472,13 @@ function playerReportHtml(id, withNotes, spOverride, lim) {
         ${row('Visceral fat', fmtN(r.visceral_fat), '< 10', c.visceralFat, r.visceral_fat)}
         ${row('Skeletal muscle', smPct != null ? smPct + '% (' + r.skeletal_muscle_mass_kg + ' kg)' : fmtN(r.skeletal_muscle_mass_kg, ' kg'), t.smMin != null ? '≥ ' + t.smMin + '%' : '—', c.smPercent, r.skeletal_muscle_mass_kg)}
       </table></div>
+    <div class="fr-col">
+    <div class="fr-sec fr-quick"><h2>Quick read</h2>${bioQuickRead(r, prev && prev.r, prev && prev.label, t).map(l => `<div class="fr-line">${l}</div>`).join('')}</div>
     <div class="fr-sec"><h2>All measurements</h2><div class="fr-target">${histAll.length > hist.length ? 'Latest ' + hist.length + ' of ' + histAll.length + ' rounds' : histAll.length + ' round' + (histAll.length === 1 ? '' : 's')}</div>
       <table><tr><th>Round</th><th>Date</th><th>Weight</th><th>Body fat</th><th>Subcut.</th><th>Hydration</th><th>BMI</th><th>FFM</th><th>Visc.</th></tr>
         ${hist.map(x => `<tr><td>${escapeHtml(x.label)}</td><td class="sm">${escapeHtml(x.date || '—')}</td><td>${fmtN(x.r.weight_kg, ' kg')}</td><td>${fmtN(x.r.body_fat_percent, '%')}</td><td>${fmtN(x.r.subcutaneous_fat_percent, '%')}</td><td>${fmtN(x.r.total_body_water_percent, '%')}</td><td>${fmtN(x.r.bmi)}</td><td>${fmtN(x.r.fat_free_mass_kg, ' kg')}</td><td>${fmtN(x.r.visceral_fat)}</td></tr>`).join('')}
       </table></div>
+    </div>
     </div>
     <div class="fr-grid" style="grid-template-columns:${notes.length ? ((lim && lim.wide) ? '1fr 1fr' : '2fr 1fr') : '1fr'}">
     <div class="fr-sec"><h2>Evolution</h2><div class="fr-target">Body fat, fat-free mass and hydration by round</div>${chartsHtml(id, 'p-charts', (lim && lim.h) || 130)}</div>
